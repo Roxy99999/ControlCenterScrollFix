@@ -462,10 +462,8 @@ static CGPoint CCSFClampShiftTracked(CGPoint t, const char *where, CCSFShiftTrac
     if ([sv isKindOfClass:[UIScrollView class]]) {
         off = fabs(((UIScrollView *)sv).contentOffset.y);
     }
-    UIScrollView *s = nil;
-    if ([self respondsToSelector:@selector(overlayScrollView)]) {
-        s = ((id (*)(id, SEL))objc_msgSend)(self, @selector(overlayScrollView));
-    }
+    // 该类在 SDK 里只有前向声明，不能对 self 直接发消息，统一走 objc_msgSend。
+    UIScrollView *s = ((id (*)(id, SEL))objc_msgSend)(self, @selector(overlayScrollView));
     if (s) off = fmax(off, fabs(s.contentOffset.y));
 
     // 只在「真溢出滑行会话」内记录偏移。铺满/收起会话恒为 0，
