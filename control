@@ -1,0 +1,9 @@
+Package: com.roxy.controlcenterscrollfix
+Name: 控制中心上滑修复
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: iOS 15.4.1 控制中心图标堆满时，上滑图标区域像未堆满时一样收起回到主界面，而不是触发整板滑行。适用于 Dopamine rootless。
+Maintainer: Roxy
+Author: Roxy
+Section: Tweaks
+Depends: mobilesubstrate, preferenceloader
