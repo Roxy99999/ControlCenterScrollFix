@@ -1,18 +1,17 @@
 //
-//  控制中心上滑修复 — Tweak.x   (v1.0.10)
+//  控制中心上滑修复 — Tweak.x   (v1.0.11)
 //  目标：iOS 15.4.1 / Dopamine (rootless) / iPhone 12 mini (A14 arm64e)
 //
 //  行为：
-//   · 竖屏、按钮刚好铺满、下面没有额外按钮 → 上滑 = 收起控制中心
-//   · 竖屏、下面真有按钮要露出            → 上滑 = 整板滑行露出下面按钮
-//   · 横屏（左右排布）                    → 完全放行系统原生左右滑动，不干预
+//   · 竖屏、按钮刚好铺满（系统 contentSize 未溢出）→ 上滑 = 收起控制中心
+//   · 竖屏、下面真有按钮（系统 contentSize 溢出） → 上滑 = 整板滑行（系统原生）
+//   · 横屏（左右排布）                            → 完全放行系统原生左右滑动，不干预
 //
-//  v1.0.8 — 重大修正：v1.0.7 日志铁证——即使视觉上有被截断的一行按钮，
-//  overlayScrollView.contentSize 全程=779(铺满值)，从来不涨到 863。
-//  所以 v1.0.2~v1.0.7 所有基于 contentSize 的判定/撑大全部空转。
-//  本版换信号：直接遍历视图层级，找出"实际超出可视区的按钮视图"，
-//  再把承载它的滚动容器 contentSize 撑到能包住——让上滑真正能滚出来。
-//  移除所有无效的 presentation provider hook（它们高频调用且从不触发）。
+//  v1.0.11 — 修复方向性错误：
+//  v1.0.8~v1.0.10 强行 setContentSize 撑开滚动容器，造出"虚假滚动空间"——
+//  上滑时整块面板被推上去，把顶部飞行/WiFi 模块和播放模块顶出屏幕，
+//  底部露出的却是一片空白（那下面没有真按钮）。这是"反着搞了"的根源。
+//  本版彻底移除撑开，不改任何布局，只按系统原生 contentSize 判定 + 手势闸门。
 //
 //  类/方法签名来自 iOS 15.5 class-dump（lechium/iPhone_OS_15.5，与 15.4.1 差一小版本）。
 //
@@ -26,18 +25,16 @@
 static NSString *const kDomain = @"com.roxy.controlcenterscrollfix";
 static BOOL ccsfEnabled = YES;
 
-// 真机数据（旧日志）：可视高 frame/bounds=812，一行按钮≈84pt。
-// v1.0.8 起不再依赖 contentSize 判溢出，只用视图实际位置。
-static const CGFloat kCCSFViewOverflowMin = 8.0;   // 按钮底部超出可视区超过 8pt 才算溢出
-// 撑开行程硬上限。真机实测：铺满时 contentSize=779、可视812（本身就差33pt），
-// 多一行按钮 contentSize=863，真实溢出只有 51pt。上限取 55pt 刚好露出一行，
-// 避免把容器撑得过大导致上滑行程过长、滑过头露出大片空白。
-static const CGFloat kCCSFMaxReveal = 55.0;
+// 真机实测（v1.0.3 日志）：可视高 frame/bounds=812，一行按钮≈84pt。
+//   铺满   contentSize=779 → over=-33
+//   多一行 contentSize=863 → over=+51
+//   多两行 contentSize=947 → over=+135
+// 10pt 阈值可干净区分"铺满"与"真溢出"。
+static const CGFloat kCCSFRealOverflowMin = 10.0;
 
-// ---------- 校准日志（确认无误后会移除）----------
+// ---------- 极简日志（确认无误后会移除）----------
 static FILE *ccsfLog = NULL;
 static int ccsfLines = 0;
-static int ccsfVerboseLeft = 3;   // 前几次手势打印完整视图树，够诊断就停
 static void CCSFLog(const char *fmt, ...) {
     if (!ccsfLog || ccsfLines > 1200) return;
     fprintf(ccsfLog, "%4d ", ccsfLines++);
@@ -61,138 +58,47 @@ static void CCSFRelaunchPrefs() {
     if (raw) CFRelease(raw);
 }
 
-// 近似判断一个视图是不是控制按钮：接近正方形、边长 38~140pt。
-static BOOL CCSFIsModuleButton(UIView *v) {
-    CGRect f = v.frame;
-    if (f.size.width < 38.0 || f.size.width > 140.0) return NO;
-    if (f.size.height < 38.0 || f.size.height > 140.0) return NO;
-    CGFloat ratio = f.size.width / f.size.height;
-    if (ratio < 0.70 || ratio > 1.43) return NO;
-    return YES;
-}
-
-// 递归遍历视图树：
-//   btn        —— 找到的按钮数量
-//   maxBottom  —— 按钮中最靠下的底边（相对 root 坐标）
-//   hostScroll —— 该最靠下按钮所在的最近 UIScrollView 祖先
-static void CCSFWalkView(UIView *v, UIView *root, int depth,
-                         int *btn, CGFloat *maxBottom, UIView **hostScroll, BOOL verbose) {
-    if (!v || depth > 16) return;
-
-    if ([v isKindOfClass:[UIScrollView class]]) {
-        UIScrollView *sv = (UIScrollView *)v;
-        if (verbose) {
-            CCSFLog("  SCROLL %s f=%.0f,%.0f,%.0f,%.0f cs=%.0f,%.0f off=%.0f,%.0f pg=%d sub=%lu",
-                    object_getClassName(v),
-                    sv.frame.origin.x, sv.frame.origin.y, sv.frame.size.width, sv.frame.size.height,
-                    sv.contentSize.width, sv.contentSize.height,
-                    sv.contentOffset.x, sv.contentOffset.y,
-                    sv.pagingEnabled, (unsigned long)sv.subviews.count);
-        }
-    }
-
-    CGRect r = [v convertRect:v.bounds toView:root];
-    if (CCSFIsModuleButton(v)) {
-        (*btn)++;
-        if (CGRectGetMaxY(r) > *maxBottom) {
-            *maxBottom = CGRectGetMaxY(r);
-            UIView *p = v.superview;
-            while (p && p != root) {
-                if ([p isKindOfClass:[UIScrollView class]]) {
-                    *hostScroll = p;
-                    break;
-                }
-                p = p.superview;
-            }
-        }
-        if (verbose && *btn <= 24) {
-            CCSFLog("  BTN %s y=%.0f..%.0f w=%.0f h=%.0f",
-                    object_getClassName(v), r.origin.y, CGRectGetMaxY(r), r.size.width, r.size.height);
-        }
-    }
-
-    for (UIView *sub in v.subviews) {
-        CCSFWalkView(sub, root, depth + 1, btn, maxBottom, hostScroll, verbose);
-    }
-}
-
-// 三态判定：
-//   1 = 真溢出（竖屏下面有按钮超出可视区）
-//   0 = 竖屏刚好铺满 / 没有按钮超出
+// 三态判定（只读系统状态，绝不修改布局）：
+//   1 = 真溢出（系统 contentSize 超出可视区，下面确有按钮）
+//   0 = 竖屏刚好铺满 / 没有溢出 → 让上滑落到收起手势
 //  -1 = 横屏 / 读不到 → 完全放行系统原逻辑，绝不误伤
-// 副作用：真溢出时把承载按钮的滚动容器 contentSize 撑到能包住最下面的按钮。
 static int CCSFDecide(id vc, const char *where) {
     if (!vc || ![vc respondsToSelector:@selector(view)]) return -1;
     UIView *root = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(view));
     if (!root) return -1;
+
+    // 横屏：内容左右排布，上滑本就该收起、左右滑是系统原生，完全不干预。
     if (root.bounds.size.width > root.bounds.size.height + 8.0) {
-        if (ccsfVerboseLeft > 0) CCSFLog("%s LANDSCAPE(root %.0fx%.0f) -> PASS",
-                                          where, root.bounds.size.width, root.bounds.size.height);
+        CCSFLog("%s LANDSCAPE(%.0fx%.0f) -> PASS", where,
+                root.bounds.size.width, root.bounds.size.height);
         return -1;
     }
 
-    int btn = 0;
-    CGFloat maxBottom = 0;
-    UIView *host = nil;
-    BOOL verbose = (ccsfVerboseLeft > 0);
-    CCSFWalkView(root, root, 0, &btn, &maxBottom, &host, verbose);
-    if (verbose) ccsfVerboseLeft--;
-
-    CGFloat visBottom = root.bounds.size.height;
-    CGFloat over = maxBottom - visBottom;
-
-    int state;
-    if (btn == 0) {
-        // 没识别到按钮视图：退回读 contentSize，宁可放行也不误伤收起。
-        UIScrollView *ov = nil;
-        if ([vc respondsToSelector:@selector(overlayScrollView)]) {
-            ov = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(overlayScrollView));
-        }
-        CGFloat csOver = ov ? (ov.contentSize.height - ov.frame.size.height) : 0;
-        state = (csOver > kCCSFViewOverflowMin) ? 1 : 0;
-        CCSFLog("%s NO_BTN fallback csOver=%.0f -> %s", where, csOver,
-                state == 1 ? "OVERFLOW" : "FULL");
-        return state;
+    UIScrollView *ov = nil;
+    if ([vc respondsToSelector:@selector(overlayScrollView)]) {
+        ov = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(overlayScrollView));
+    }
+    if (!ov) {
+        CCSFLog("%s NO_OVERLAY -> PASS", where);
+        return -1;
     }
 
-    state = (over > kCCSFViewOverflowMin) ? 1 : 0;
+    CGFloat csH = ov.contentSize.height;
+    CGFloat visH = ov.frame.size.height;
+    CGFloat over = csH - visH;
+    int state = (over > kCCSFRealOverflowMin) ? 1 : 0;
 
-    // 真溢出：把承载最下面按钮的滚动容器撑到能包住它，让上滑能真正滚出来。
-    // v1.0.9：撑开量加上限 = 可视高度 + 一行按钮高度，避免滑行行程过长。
-    if (state == 1 && host && [host isKindOfClass:[UIScrollView class]]) {
-        UIScrollView *sv = (UIScrollView *)host;
-        CGFloat need = maxBottom + 16.0;
-        CGFloat cap = visBottom + kCCSFMaxReveal;
-        if (need > cap) need = cap;
-        if (sv.contentSize.height < need) {
-            if (verbose) CCSFLog("  EXPAND host=%s csH=%.0f -> %.0f (cap=%.0f)",
-                                 object_getClassName(host), sv.contentSize.height, need, cap);
-            [sv setContentSize:CGSizeMake(sv.contentSize.width, need)];
-        }
-        // 若 host 不是 overlayScrollView，overlay 也要放行滚动，否则手势仍可能被判为不可滚。
-        UIScrollView *ov = nil;
-        if ([vc respondsToSelector:@selector(overlayScrollView)]) {
-            ov = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(overlayScrollView));
-        }
-        if (ov && ov != sv && ov.contentSize.height < need) {
-            if (verbose) CCSFLog("  EXPAND overlay csH=%.0f -> %.0f (cap=%.0f)", ov.contentSize.height, need, cap);
-            [ov setContentSize:CGSizeMake(ov.contentSize.width, need)];
-        }
-    }
-
-    CCSFLog("%s btn=%d maxBottom=%.0f vis=%.0f over=%.0f host=%s -> %s",
-            where, btn, maxBottom, visBottom, over,
-            host ? object_getClassName(host) : "nil",
+    CCSFLog("%s cs=%.0f vis=%.0f over=%.0f -> %s",
+            where, csH, visH, over,
             state == 1 ? "OVERFLOW(slide)" : "FULL(dismiss)");
     return state;
 }
 
 // ============================================================
-// overlayVC — 手势闸门
+// overlayVC — 手势闸门（铺满拦滑行让收起；真溢出放行系统原生滑行）
 // ============================================================
 %hook CCUIModularControlCenterOverlayViewController
 
-// 可滚动闸门：铺满时强制 NO 让收起手势接管；真溢出时强制 YES 放行滚动。
 - (BOOL)_scrollViewIsScrollable {
     BOOL orig = %orig;
     int state = ccsfEnabled ? CCSFDecide(self, "SCL") : -1;
@@ -201,7 +107,6 @@ static int CCSFDecide(id vc, const char *where) {
     return orig;
 }
 
-// 滚动 pan 闸门：真溢出放行，铺满拦掉。
 - (BOOL)_scrollPanGestureRecognizerShouldBegin:(id)gesture {
     BOOL orig = %orig;
     int state = ccsfEnabled ? CCSFDecide(self, "PAN") : -1;
@@ -217,26 +122,18 @@ static int CCSFDecide(id vc, const char *where) {
     return orig;
 }
 
-// 收起 pan / flick：真溢出时拦掉，让滚动独占上滑。
 - (BOOL)_dismissalPanGestureRecognizerShouldBegin:(id)gesture {
     BOOL orig = %orig;
     int state = ccsfEnabled ? CCSFDecide(self, "DPAN") : -1;
     if (state == 1) return NO;
     return orig;
 }
+
 - (BOOL)_dismissalFlickGestureRecognizerShouldBegin:(id)gesture {
     BOOL orig = %orig;
     int state = ccsfEnabled ? CCSFDecide(self, "FLK") : -1;
     if (state == 1) return NO;
     return orig;
-}
-
-- (void)scrollViewDidScroll:(id)sv {
-    %orig;
-    if (ccsfEnabled && ccsfLines < 1200) {
-        UIScrollView *s = ((id (*)(id, SEL))objc_msgSend)(self, @selector(overlayScrollView));
-        if (s) CCSFLog("SCROLL offY=%.1f csH=%.0f", s.contentOffset.y, s.contentSize.height);
-    }
 }
 
 - (id)_beginDismissalAnimated:(BOOL)animated interactive:(BOOL)interactive {
@@ -253,8 +150,8 @@ static int CCSFDecide(id vc, const char *where) {
     CCSFRelaunchPrefs();
     ccsfLog = fopen("/var/jb/tmp/ccsf_diag.txt", "w");
     if (ccsfLog) {
-        fprintf(ccsfLog, "=== ControlCenterScrollFix v1.0.8 === enabled=%d viewOverflowMin=%.1f\n",
-                ccsfEnabled, kCCSFViewOverflowMin);
+        fprintf(ccsfLog, "=== ControlCenterScrollFix v1.0.11 === enabled=%d overflowMin=%.1f\n",
+                ccsfEnabled, kCCSFRealOverflowMin);
         fflush(ccsfLog);
     }
     CFNotificationCenterAddObserver(
