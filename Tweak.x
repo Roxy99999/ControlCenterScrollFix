@@ -1,5 +1,5 @@
 //
-//  控制中心上滑修复 — Tweak.x   (v1.0.6)
+//  控制中心上滑修复 — Tweak.x   (v1.0.7)
 //  目标：iOS 15.4.1 / Dopamine (rootless) / iPhone 12 mini (A14 arm64e)
 //
 //  行为：
@@ -28,9 +28,10 @@
 static NSString *const kDomain = @"com.roxy.controlcenterscrollfix";
 static BOOL ccsfEnabled = YES;
 
-// 真机数据：铺满 overflow=-33，多一行 +51，多两行 +135，一行 = 84pt。
+// 真机数据：铺满 overflow=-33，多一行 +51（不滑），多两行 +135（能滑），一行 = 84pt。
 static const CGFloat kCCSFRealOverflowMin = 10.0;
-static const CGFloat kCCSFSlideMinOverflow = 90.0;  // 撑大到这个可滚量（≈多一行多一点）
+// 撑大可滚量：必须超过系统实测能滑的 135pt。v1.0.6 用 90pt 不够，v1.0.7 提到 160pt 留足余量。
+static const CGFloat kCCSFSlideMinOverflow = 160.0;
 
 // ---------- 校准日志（确认无误后会移除）----------
 static FILE *ccsfLog = NULL;
@@ -288,7 +289,7 @@ static void CCSFEnsureSlideRoom(id self) {
     CCSFRelaunchPrefs();
     ccsfLog = fopen("/var/jb/tmp/ccsf_diag.txt", "w");
     if (ccsfLog) {
-        fprintf(ccsfLog, "=== ControlCenterScrollFix v1.0.6 === enabled=%d min=%.1f slideMin=%.1f\n",
+        fprintf(ccsfLog, "=== ControlCenterScrollFix v1.0.7 === enabled=%d min=%.1f slideMin=%.1f\n",
                 ccsfEnabled, kCCSFRealOverflowMin, kCCSFSlideMinOverflow);
         fflush(ccsfLog);
     }
