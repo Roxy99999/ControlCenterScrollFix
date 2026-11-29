@@ -1,5 +1,5 @@
 //
-//  控制中心上滑修复 — Tweak.x   (v1.0.9)
+//  控制中心上滑修复 — Tweak.x   (v1.0.10)
 //  目标：iOS 15.4.1 / Dopamine (rootless) / iPhone 12 mini (A14 arm64e)
 //
 //  行为：
@@ -29,9 +29,10 @@ static BOOL ccsfEnabled = YES;
 // 真机数据（旧日志）：可视高 frame/bounds=812，一行按钮≈84pt。
 // v1.0.8 起不再依赖 contentSize 判溢出，只用视图实际位置。
 static const CGFloat kCCSFViewOverflowMin = 8.0;   // 按钮底部超出可视区超过 8pt 才算溢出
-// v1.0.9：撑开行程硬上限。真机一行按钮≈84pt，最多只露出一行多一点，
+// 撑开行程硬上限。真机实测：铺满时 contentSize=779、可视812（本身就差33pt），
+// 多一行按钮 contentSize=863，真实溢出只有 51pt。上限取 55pt 刚好露出一行，
 // 避免把容器撑得过大导致上滑行程过长、滑过头露出大片空白。
-static const CGFloat kCCSFMaxReveal = 100.0;
+static const CGFloat kCCSFMaxReveal = 55.0;
 
 // ---------- 校准日志（确认无误后会移除）----------
 static FILE *ccsfLog = NULL;
