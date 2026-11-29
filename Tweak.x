@@ -1,123 +1,137 @@
 //
-//  控制中心上滑修复 — Tweak.x   (v1.0.18)
+//  控制中心上滑修复 — Tweak.x   (v1.0.16 发布版)
 //  目标：iOS 15.4.1 / Dopamine (rootless) / iPhone 12 mini (A14 arm64e)
+//
+//  发布版说明：逻辑与 v1.0.16 完全一致，仅移除全部诊断日志
+//  （不再写 /var/jb/tmp/ccsf_diag.txt），判定、手势闸门、位移处理均未改动。
 //
 //  行为：
 //   · 竖屏、按钮刚好铺满、下面没有额外按钮 → 上滑 = 收起控制中心
 //   · 竖屏、下面真有按钮要露出（哪怕多一个）→ 上滑 = 整板滑行露出下面按钮
 //   · 横屏（左右排布）                    → 完全放行系统原生左右滑动，不干预
 //
-//  ═══════════════════════════════════════════════════════════════
-//  v1.0.17 — 结构性优化：从根上消除「概率性失效」
-//  ═══════════════════════════════════════════════════════════════
-//  现象：v1.0.16 大体可用，但同样操作有时收不起、有时下滑弹回、有时删掉
-//  按钮后还能滑 —— 间歇性复发，不是阈值问题。
+//  v1.0.13 — 修复「把下面那排按钮删掉后，上滑还是整板滑行」：
+//  根因不是判定阈值，而是状态污染。v1.0.8~1.0.12 在真溢出时把 host /
+//  overlay 的 contentSize 撑大，用来让上滑真的能滚出下面那排按钮；但撑大之后
+//  从不还原。用户删掉多余按钮后，虽然判定已经变回「铺满」，滚动容器却仍然是
+//  被撑大的高度，系统自己的 _scrollViewIsScrollable / 速度闸门依旧认为面板可滚，
+//  scroll pan 抢在收起手势前面接管，于是「去掉按钮了还能滑」。
+//  本版：
+//   1. 每次判定为铺满时，把所有被撑过的滚动容器 contentSize 还原到原始值；
+//   2. 铺满时把 scroll pan 的速度闸门也强制拦掉（上一版漏了这一路）；
+//   3. 铺满时把残留的 contentOffset 归零，避免面板停在滑上去的位置；
+//   4. 遍历视图时跳过隐藏/透明子树，避免编辑态缓存视图被当成「下面多出的按钮」；
+//   5. 溢出改成「双条件」：最靠下那行按钮的底边确实超出可视区(>12pt)，
+//      且它的上边缘已接近屏幕底部(> visBottom-45pt)。铺满时最后一行的上边缘
+//      离屏幕底部还有一整行(≈84pt)，不会误判；下面哪怕只多一个按钮也会命中。
+//  保留 v1.0.12 的位移 clamp（底部空白最大 40pt），只在真溢出时生效。
 //
-//  根因：此前所有版本都用 [v convertRect:v.bounds toView:root] 取按钮坐标。
-//  UIScrollView 的 bounds.origin 就是 contentOffset，面板一旦上滑，这个坐标
-//  会整体减去 contentOffset；按钮看起来「变高了」，maxBottom 变小，判定就被
-//  重算成「铺满」。而系统在一次手势里会反复询问 _scrollViewIsScrollable /
-//  PAN / VEL / DPAN / FLK，每次都重新遍历 —— 面板位置不同，判定结果就不同，
-//  于是同一套布局一阵判铺满、一阵判真溢出。v1.0.14~1.0.16 的手势锁、回顶
-//  判定、会话隔离全是在给这个抖动打补丁，越补越复杂，还相继引入了
-//  「0.5s 锁过期」「收不起控制中心」等死锁。
+//  v1.0.14 — 修复「真溢出上滑后，下滑回顶部不跟手、瞬间弹回且顶部模糊层消失」：
+//  根因一：一次手势里，上滑/下滑途中系统会反复问 _scrollViewIsScrollable / 各个
+//    pan 闸门。面板一旦位移，按钮相对 root 的坐标就变了，CCSFDecide 会被重新算成
+//    「铺满」，于是立刻还原 contentSize、把 contentOffset 归零 —— 面板瞬间弹回顶部，
+//    交互式转场被强行结束，状态栏那层模糊也随动画一次性切掉。
+//    → 一次真溢出的手势会话内锁定判定为「真溢出」，不重新遍历、不还原；
+//      等面板回到顶部静止、或下一次新手势开始时才解锁重判。
+//  根因二：v1.0.12 的位移 clamp 用 fabs+copysign 不分方向，下滑时被钳成固定值，
+//    转场方向突变 → 系统判定交互结束、瞬间回顶 + 模糊层丢失。
+//    → clamp 只在「上滑方向、位移递增」时生效；下滑（位移递减/符号相反）完全放行。
+//  另外去掉铺满时的 contentOffset 强制归零，避免任何阶段出现瞬间跳动。
 //
-//  本版改为：按钮坐标 = 从 root 起逐层累加 frame.origin.y 的「布局坐标」。
-//  frame 是 layout 值，不含 contentOffset，也不受 transform 影响 ——
-//  面板怎么滑、停多久，判定结果恒定不变。既然判定天然稳定：
-//    · 手势锁 / 会话 / atTop / SafeRestore 整套状态机全部删除；
-//    · 闸门只读判定结果，不再互相抢状态，不可能死锁；
-//    · contentSize 的撑大与还原做成幂等，且只在面板回顶时还原。
+//  v1.0.15 — v1.0.14 仍不奏效，逐帧录屏锁定了真正原因：
+//  用户上滑后会把面板停在上方约 1.7s（帧16~26），而 v1.0.14 的锁只有 0.5s 就过期了。
+//  下滑手势一开始，系统重新问判定，锁早已失效 → 面板位移后的按钮坐标被重算成「铺满」
+//  → 还原 contentSize / _scrollViewIsScrollable 变 NO → 一帧之内弹回顶部（帧26→27），
+//  顶部保护状态栏的那层模糊也随转场被一次性切掉。
+//  本版：
+//   1. 锁不再按时间过期。只要面板还没回到顶部（presentation 位移或滚动偏移 >2pt）
+//      就一直锁定「真溢出」；只有面板真的回到顶部 / 控制中心重新出现才解锁重判。
+//   2. 还原 contentSize 加硬前置条件：面板不在顶部时，即使算出「铺满」也不还原，
+//      并继续按真溢出放行，保证下滑全程跟手。
+//   3. 下滑的新手势不再解锁重判（面板还在上方），避免下滑一开始就弹回。
+//   4. 移除 SlideUp provider 的 _pullUpTranslation clamp：它给的是「目标位移」，
+//      在下滑开始时最容易让系统把交互式转场改成一次性动画 → 模糊层瞬间消失。
 //
-//  其它加固：
-//   1. 同一次手势内各闸门共享 0.1s 判定缓存，杜绝 SCL/PAN/VEL/DPAN 各算各的；
-//      每个新手势入口强制失效缓存，删/加按钮后立刻生效，不引入延迟。
-//   2. 记录 contentSize 原始值时绑定 root 指针，控制中心重建视图树后自动清空，
-//      避免指针地址复用导致还原到错误的高度。
-//   3. 去掉前几次手势打印完整视图树的 verbose 日志，降低开销与抖动。
-//   4. 保留：双条件溢出判定、40pt 底部空白上限、只在上滑方向生效的 clamp、
-//      横屏放行、v1.0.15 起不再 hook SlideUp provider 的目标位移。
-//
-//  ═══════════════════════════════════════════════════════════════
-//  v1.0.18 — 修正 v1.0.17 的回归「下面加按钮又不检测、上滑直接收起」
-//  ═══════════════════════════════════════════════════════════════
-//  v1.0.17 把坐标换成纯 frame 链累加，虽然抗滚动，却丢掉了控制中心容器上的
-//  transform（convertRect 会算进去、frame 链不会），算出的 bottom/top 明显偏小，
-//  双条件里的 out / row 都不成立 → 真溢出被判成铺满 → 永远走收起。
-//  修正：恢复 v1.0.13~1.0.16 已验证过的 convertRect:toView:root 数值基准，
-//  但在遍历时把「root→v 路径上所有祖先 UIScrollView 的 contentOffset.y」加回去。
-//  UIScrollView 的 bounds.origin 就是 contentOffset，convertRect 会把它减掉；
-//  补偿后得到的正是「面板在顶部」时的坐标：面板在顶部时补偿为 0，数值与
-//  v1.0.16 逐字节一致；面板滑上去时补偿量正好抵消滚动量，判定恒定不变。
-//  于是既保住已验证的判定准确性，又不需要任何手势锁/会话/回顶状态机。
+//  v1.0.16 — 修复 v1.0.15 的回归「铺满状态上滑收不起控制中心」：
+//  逐帧录屏：连续上滑数次，面板只轻微上移一点点，控制中心始终不消失。
+//  根因：v1.0.15 把 updatePresentation 的「跟手位移 translation」当成
+//  「面板是否还在上方」的信号。但收起控制中心时手指上滑同样会产生非零
+//  translation —— 于是收起手势刚一开始，CCSFPanelAtTop() 就变成 NO，
+//  CCSFSafeRestore 随即把 state=0(铺满) 强行改写成 1(真溢出)，
+//  _scrollViewIsScrollable 返回 YES、scroll pan 放行、dismissal 被拦；
+//  紧接着 _scrollPanGestureRecognizerShouldBegin 置起 ccsfGestureLocked，
+//  之后 CCSFDecide 因 !atTop 永远 return 1，形成死锁 → 再也收不起来。
+//  本版：
+//   1. 「面板在上方」只认 UIScrollView 的真实滚动偏移，彻底删除跟手位移信号；
+//   2. 删除 CCSFSafeRestore 把 0 改写成 1 的逻辑（面板在上方时 CCSFDecide
+//      开头已直接 return 1，根本走不到还原，改写纯属多余且致命）；
+//   3. 滚动偏移只在「真溢出滑行会话」内记录，铺满/收起会话恒为 0，
+//      两个会话彻底隔离，锁永远不会粘住铺满状态；
+//   4. 状态更新不再受日志 1200 行上限影响（原来超限后状态会永久粘滞）。
+//  下滑跟手、40pt 空白上限、双条件判定全部保持不变。
 //
 //  类/方法签名来自 iOS 15.5 class-dump（lechium/iPhone_OS_15.5，与 15.4.1 差一小版本）。
-//  注意：该类在 SDK 里只有前向声明，hook 内不能对 self 直接发消息，统一走 objc_msgSend。
 //
 
 #import <UIKit/UIKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#include <stdio.h>
-#include <stdarg.h>
 #include <stdint.h>
-#include <string.h>
 #include <math.h>
 
 static NSString *const kDomain = @"com.roxy.controlcenterscrollfix";
 static BOOL ccsfEnabled = YES;
 
-// 底部空白来自「整块面板跟手上移的位移」，不是 contentSize；只在真溢出时限制。
-static const CGFloat kCCSFMaxShift = 40.0;
-static int ccsfLastState = 0;          // 最近一次判定，供位移 clamp 使用
+// v1.0.12 的成果：底部空白来自「整块面板跟手上移的位移」，不是 contentSize。
+// 给跟手位移、转场位移、SlideUp 目标位移三处同时设上限，只在真溢出时生效。
+static const CGFloat kCCSFMaxShift = 40.0;   // 上滑最大位移(pt)，即底部空白的最大高度
+static int ccsfLastState = 0;                 // CCSFDecide 最近一次判定，供位移 hook 使用
 
-// 真机数据（旧日志）：可视高 812pt，一行按钮 ≈84pt。
-static const CGFloat kCCSFViewOverflowMin = 12.0;   // 排除贴边像素抖动
-static const CGFloat kCCSFBottomRowMin   = 45.0;   // 铺满时最后一行上边缘离底部约 84pt
-static const CGFloat kCCSFMaxReveal      = 55.0;   // 撑开行程上限，刚好露出一行
+// v1.0.14：一次真溢出手势会话内锁定判定，杜绝「面板位移后按钮坐标变化 → 误判铺满
+// → 立刻还原容器/归零位移 → 瞬间弹回顶部 + 模糊层消失」。
+static BOOL ccsfGestureLocked = NO;
+static CFAbsoluteTime ccsfLockTime = 0;
+static void CCSFKeepLockAlive(void) { ccsfLockTime = CFAbsoluteTimeGetCurrent(); }
 
-// ---------- contentSize 记录（只存指针值，不持有对象） ----------
-static NSMutableDictionary *ccsfOrigCS = nil;
-static uintptr_t ccsfTrackedRootKey = 0;   // 绑定当前视图树，防止地址复用污染
-static BOOL ccsfExpanded = NO;             // 是否曾撑大过，避免无谓的系统状态改动
-static NSNumber *CCSFKey(id obj) {
-    return [NSNumber numberWithUnsignedLongLong:(unsigned long long)(uintptr_t)(__bridge void *)obj];
-}
-
-// ---------- 同帧判定缓存 ----------
-// 一次手势里系统会把 SCL / PAN / VEL / DPAN / FLK 问好几遍，缓存保证它们结果一致。
-// 每个新手势入口都调用 CCSFInvalidateCache()，所以布局变化立刻生效。
-static int ccsfCachedState = -2;          // -2 = 缓存无效
-static CFAbsoluteTime ccsfCacheTime = 0;
-static void CCSFInvalidateCache(void) { ccsfCachedState = -2; }
-
-// ---------- 位移趋势：区分「上滑离开顶部」与「下滑回顶部」 ----------
+// 位移趋势跟踪：区分「正在上滑离开顶部」与「正在下滑回顶部」。
 typedef struct {
     CGFloat lastAbs;
     BOOL reversing;
     BOOL armed;
-    int upSign;
+    int upSign;      // 本次手势里「上滑」方向的符号（-1 / +1）
 } CCSFShiftTrack;
 static CCSFShiftTrack ccsfTrackUpdate = {0, NO, NO, 0};
 static CCSFShiftTrack ccsfTrackTrans  = {0, NO, NO, 0};
-static void CCSFTrackReset(CCSFShiftTrack *tr) {
-    tr->lastAbs = 0; tr->reversing = NO; tr->armed = NO; tr->upSign = 0;
+static BOOL ccsfReversingNow = NO;       // 当前是否处于下滑回顶部阶段
+
+// v1.0.16：面板是否「已经回到顶部静止」，只认真实滚动偏移。
+// 绝不能用 updatePresentation 的跟手 translation —— 收起手势也有手指位移，
+// v1.0.15 正是把两者混为一谈，导致铺满收起被判成「面板还在上方」。
+// 该值由 scrollViewDidScroll 事件驱动：面板停在上方时保持非零（无超时，
+// 停留多久都不提前解锁），滚回顶部时最后一次回调把它归零。
+static CGFloat ccsfPanelOffsetAbs = 0;
+static BOOL CCSFPanelAtTop(void) {
+    return ccsfPanelOffsetAbs < 2.0;
 }
 
-// ---------- 极简日志（状态不依赖它，写满即停） ----------
-static FILE *ccsfLog = NULL;
-static int ccsfLines = 0;
-static void CCSFLog(const char *fmt, ...) {
-    if (!ccsfLog || ccsfLines > 600) return;
-    fprintf(ccsfLog, "%4d ", ccsfLines++);
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(ccsfLog, fmt, args);
-    va_end(args);
-    fputc('\n', ccsfLog);
-    fflush(ccsfLog);
+// 真机数据（旧日志）：可视高 frame/bounds=812，一行按钮≈84pt。
+// 12pt 只用来排除贴边的像素抖动，「多一个按钮」靠下面的行位置条件识别。
+static const CGFloat kCCSFViewOverflowMin = 12.0;
+// 铺满时最后一行按钮上边缘距屏幕底部约一整行(84pt)；
+// 多出一行时这行的上边缘几乎贴着屏幕底部，取 45pt 作为分界。
+static const CGFloat kCCSFBottomRowMin = 45.0;
+// 撑开行程硬上限：真实溢出只有约 51~84pt，上限 55pt 刚好露出一行。
+static const CGFloat kCCSFMaxReveal = 55.0;
+
+// v1.0.13：只记录「指针值 -> 撑大前的 contentSize.height」，绝不保存对象引用，
+// 避免控制中心重建视图后留下悬空指针。还原时只操作本次遍历中确实存活的视图。
+static NSMutableDictionary *ccsfOrigCS = nil;
+static NSNumber *CCSFKey(id obj) {
+    return [NSNumber numberWithUnsignedLongLong:(unsigned long long)(uintptr_t)(__bridge void *)obj];
 }
+
+// 发布版：不写任何诊断日志，也不创建 /var/jb/tmp/ccsf_diag.txt。
 
 static void CCSFRelaunchPrefs() {
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
@@ -141,7 +155,8 @@ static BOOL CCSFIsModuleButton(UIView *v) {
     return YES;
 }
 
-// 隐藏 / 透明子树里常有编辑态复用缓存的离屏按钮，必须跳过。
+// v1.0.13：隐藏 / 透明的子树里常有编辑态、复用缓存的离屏按钮，
+// 它们会一直落在可视区下方，是「删掉按钮后仍判溢出」的另一来源。
 static BOOL CCSFIsHiddenChain(UIView *v, UIView *root) {
     UIView *p = v;
     while (p) {
@@ -152,50 +167,29 @@ static BOOL CCSFIsHiddenChain(UIView *v, UIView *root) {
     return NO;
 }
 
-static char ccsfBottomClass[128] = "nil";
-static CGFloat ccsfBottomTop = 0;      // 最靠下按钮的上边缘（补偿后的 root 坐标）
-static CGFloat ccsfBottomComp = 0;     // 该按钮用到的补偿量，仅供日志对比
+static CGFloat ccsfBottomTop = 0;   // 最靠下那个按钮的上边缘（root 坐标）
 
-// 递归遍历视图树。
-// offsetSum = root→v 路径上「被我们撑大过的祖先 UIScrollView」的 contentOffset.y 之和。
-// convertRect:toView:root 会沿路把这些偏移减掉，加回来即还原成面板在顶部时的坐标：
-//   · 面板在顶部：offsetSum=0，与 v1.0.16 的判定数值完全一致；
-//   · 面板滑上去：补偿量抵消滚动量，判定不再随位移漂移；
-//   · 容器上的 transform 仍由 convertRect 正确计入（v1.0.17 正是丢了这一项）。
-//   btn / maxBottom / hostScroll —— 按钮数、最靠下底边、该按钮最近的滚动容器祖先
-//   scrolls —— 本次遇到的滚动容器（仅在本次调用内存活）
-static void CCSFWalkView(UIView *v, UIView *root, int depth, CGFloat offsetSum,
+// 递归遍历视图树：
+//   btn        —— 找到的按钮数量
+//   maxBottom  —— 按钮中最靠下的底边（相对 root 坐标）
+//   hostScroll —— 该最靠下按钮所在的最近 UIScrollView 祖先
+//   scrolls    —— 本次遍历遇到的所有滚动容器（仅本次调用内使用，对象必然存活）
+static void CCSFWalkView(UIView *v, UIView *root, int depth,
                          int *btn, CGFloat *maxBottom, UIView **hostScroll,
                          NSMutableArray *scrolls) {
     if (!v || depth > 16) return;
     if (CCSFIsHiddenChain(v, root)) return;
 
-    // 当前节点若自己是 scrollView，它自身的 contentOffset 只影响「子视图」的坐标，
-    // 不影响它自己，所以只累加给下一层。
-    // 只补偿「被我们撑大过」的容器（ccsfOrigCS 里有记录）：
-    //   · 面板在顶部时这些容器 offset=0，补偿量必为 0，数值与 v1.0.16 逐字节一致；
-    //   · 控制中心里那些自带常驻偏移的内部滚动视图不会被误补偿，避免铺满时
-    //     坐标被推高、把「刚好铺满」误判成真溢出。
-    CGFloat childOffsetSum = offsetSum;
     if ([v isKindOfClass:[UIScrollView class]]) {
-        UIScrollView *sv = (UIScrollView *)v;
-        [scrolls addObject:[NSValue valueWithNonretainedObject:sv]];
-        if ([ccsfOrigCS objectForKey:CCSFKey(sv)]) {
-            childOffsetSum = offsetSum + sv.contentOffset.y;
-        }
+        [scrolls addObject:[NSValue valueWithNonretainedObject:v]];
     }
 
     CGRect r = [v convertRect:v.bounds toView:root];
-    CGFloat y = r.origin.y + offsetSum;
     if (CCSFIsModuleButton(v)) {
         (*btn)++;
-        CGFloat bottom = CGRectGetMaxY(r) + offsetSum;
-        if (bottom > *maxBottom) {
-            *maxBottom = bottom;
-            ccsfBottomTop = y;
-            ccsfBottomComp = offsetSum;
-            strncpy(ccsfBottomClass, object_getClassName(v), sizeof(ccsfBottomClass) - 1);
-            ccsfBottomClass[sizeof(ccsfBottomClass) - 1] = '\0';
+        if (CGRectGetMaxY(r) > *maxBottom) {
+            *maxBottom = CGRectGetMaxY(r);
+            ccsfBottomTop = r.origin.y;
             UIView *p = v.superview;
             while (p && p != root) {
                 if ([p isKindOfClass:[UIScrollView class]]) {
@@ -208,11 +202,33 @@ static void CCSFWalkView(UIView *v, UIView *root, int depth, CGFloat offsetSum,
     }
 
     for (UIView *sub in v.subviews) {
-        CCSFWalkView(sub, root, depth + 1, childOffsetSum, btn, maxBottom, hostScroll, scrolls);
+        CCSFWalkView(sub, root, depth + 1, btn, maxBottom, hostScroll, scrolls);
     }
 }
 
-// 撑大：只记一次原始高度；之后仅保证下限，系统重布局把 contentSize 改回去也能恢复。
+// 铺满：把所有被我们撑过的滚动容器还原到撑大之前的高度。
+// v1.0.14：不再强制归零 contentOffset —— 任何阶段瞬间清零都会让面板跳一下。
+static void CCSFRestoreContentSizes(NSMutableArray *scrolls, id vc) {
+    (void)vc;   // v1.0.14 起不再触碰 contentOffset
+    if (!ccsfOrigCS || ccsfOrigCS.count == 0) return;
+    for (NSValue *val in scrolls) {
+        UIScrollView *sv = (UIScrollView *)[val nonretainedObjectValue];
+        if (!sv) continue;
+        NSNumber *key = CCSFKey(sv);
+        NSNumber *orig = [ccsfOrigCS objectForKey:key];
+        if (!orig) continue;
+        CGFloat h = [orig doubleValue];
+        if (sv.contentSize.height > h + 1.0) {
+            [sv setContentSize:CGSizeMake(sv.contentSize.width, h)];
+        }
+    }
+    [ccsfOrigCS removeAllObjects];
+}
+
+// v1.0.16：删除 CCSFSafeRestore。锁住且面板在上方时 CCSFDecide 开头已直接
+// return 1，压根走不到还原；把 0 改写成 1 只会在「铺满收起」时误伤。
+
+// 真溢出：撑大前先记住原始高度（只在第一次记，避免把撑大值当成原始值）。
 static void CCSFExpandIfNeeded(UIScrollView *sv, CGFloat need) {
     if (!sv || ![sv isKindOfClass:[UIScrollView class]]) return;
     NSNumber *key = CCSFKey(sv);
@@ -220,147 +236,97 @@ static void CCSFExpandIfNeeded(UIScrollView *sv, CGFloat need) {
         [ccsfOrigCS setObject:[NSNumber numberWithDouble:sv.contentSize.height] forKey:key];
     }
     if (sv.contentSize.height < need) {
-        CCSFLog("EXPAND %s csH=%.0f -> %.0f",
-                object_getClassName(sv), sv.contentSize.height, need);
         [sv setContentSize:CGSizeMake(sv.contentSize.width, need)];
-    }
-}
-
-// 还原：只在面板确实回到顶部时做。下滑途中改 contentSize 会让系统把面板弹回顶部。
-static void CCSFRestoreContentSizes(NSMutableArray *scrolls) {
-    if (!ccsfOrigCS || ccsfOrigCS.count == 0) return;
-    for (NSValue *val in scrolls) {
-        UIScrollView *sv = (UIScrollView *)[val nonretainedObjectValue];
-        if (!sv) continue;
-        NSNumber *orig = [ccsfOrigCS objectForKey:CCSFKey(sv)];
-        if (!orig) continue;
-        CGFloat h = [orig doubleValue];
-        if (sv.contentSize.height > h + 1.0) {
-            CCSFLog("RESTORE %s csH=%.0f -> %.0f",
-                    object_getClassName(sv), sv.contentSize.height, h);
-            [sv setContentSize:CGSizeMake(sv.contentSize.width, h)];
-        }
-    }
-    [ccsfOrigCS removeAllObjects];
-}
-
-// 只检查「被我们撑大过」的容器。控制中心里还有不少自带偏移的嵌套滚动视图，
-// 若把它们也算进来，会误判成「面板未回顶」，导致删掉按钮后容器永远不还原。
-static BOOL CCSFScrollViewsAtTop(NSMutableArray *scrolls, UIScrollView *ov) {
-    if (!ccsfOrigCS || ccsfOrigCS.count == 0) return YES;
-    for (NSValue *val in scrolls) {
-        UIScrollView *sv = (UIScrollView *)[val nonretainedObjectValue];
-        if (!sv || ![ccsfOrigCS objectForKey:CCSFKey(sv)]) continue;
-        if (fabs(sv.contentOffset.y) > 2.0) return NO;
-    }
-    if (ov && [ccsfOrigCS objectForKey:CCSFKey(ov)] && fabs(ov.contentOffset.y) > 2.0) return NO;
-    return YES;
-}
-
-// 幂等地把 contentSize 对齐到当前判定，绝不因判定抖动反复改动系统状态。
-static void CCSFApplyContentSize(int state, NSMutableArray *scrolls,
-                                 UIView *host, UIScrollView *ov, CGFloat need) {
-    if (state == 1) {
-        if (need > 0.0) {
-            if (host) CCSFExpandIfNeeded((UIScrollView *)host, need);
-            if (ov && ov != host) CCSFExpandIfNeeded(ov, need);
-            ccsfExpanded = YES;
-        }
-    } else if (ccsfExpanded && CCSFScrollViewsAtTop(scrolls, ov)) {
-        CCSFRestoreContentSizes(scrolls);
-        ccsfExpanded = NO;
     }
 }
 
 // 三态判定：
 //   1 = 真溢出（竖屏下面有按钮超出可视区）
 //   0 = 竖屏刚好铺满 / 没有按钮超出
-//  -1 = 横屏 / 读不到 → 完全放行系统原逻辑
-static int CCSFDecide(id vc, const char *where) {
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (ccsfCachedState != -2 && now - ccsfCacheTime < 0.10) {
-        ccsfLastState = ccsfCachedState;
-        return ccsfCachedState;
+//  -1 = 横屏 / 读不到 → 完全放行系统原逻辑，绝不误伤
+static int CCSFDecide(id vc) {
+    // 真溢出的手势还在进行：面板正在位移，此时按钮坐标不代表布局，
+    // 一律沿用「真溢出」，绝不重新遍历、绝不还原容器。
+    if (ccsfGestureLocked) {
+        // 不看时间：面板只要还在上方就一直锁定，停留多久都不会提前解锁。
+        // v1.0.16：偏移只在真溢出会话内记录，铺满收起时恒为 0 → 必然解锁。
+        if (!CCSFPanelAtTop()) {
+            ccsfLastState = 1;
+            return 1;
+        }
+        ccsfGestureLocked = NO;
     }
-
     ccsfLastState = -1;
     if (!vc || ![vc respondsToSelector:@selector(view)]) return -1;
     UIView *root = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(view));
     if (!root) return -1;
-
-    // 视图树重建后，旧的指针记录可能指向地址已复用的新对象，必须清空。
-    uintptr_t rk = (uintptr_t)(__bridge void *)root;
-    if (ccsfTrackedRootKey != rk) {
-        [ccsfOrigCS removeAllObjects];
-        ccsfExpanded = NO;
-        ccsfTrackedRootKey = rk;
-        CCSFLog("ROOT CHANGED -> reset contentSize records");
-    }
-
-    if (root.bounds.size.width > root.bounds.size.height + 8.0) {
-        ccsfLastState = -1;
-        ccsfCachedState = -1;
-        ccsfCacheTime = now;
-        return -1;                       // 横屏：原生左右滑动完全放行
-    }
+    if (root.bounds.size.width > root.bounds.size.height + 8.0) return -1;
 
     int btn = 0;
     CGFloat maxBottom = 0;
     UIView *host = nil;
     NSMutableArray *scrolls = [NSMutableArray array];
-    ccsfBottomClass[0] = '\0';
     ccsfBottomTop = 0;
-    ccsfBottomComp = 0;
-    // 从 root 起算，与 v1.0.16 的判定基准完全一致（convertRect 到 root）。
-    CCSFWalkView(root, root, 0, 0.0, &btn, &maxBottom, &host, scrolls);
-
-    UIScrollView *ov = nil;
-    if ([vc respondsToSelector:@selector(overlayScrollView)]) {
-        ov = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(overlayScrollView));
-    }
+    CCSFWalkView(root, root, 0, &btn, &maxBottom, &host, scrolls);
 
     CGFloat visBottom = root.bounds.size.height;
     CGFloat over = maxBottom - visBottom;
+
     int state;
     if (btn == 0) {
-        // 没识别到按钮：退回读 contentSize，宁可放行也不误伤收起。
+        // 没识别到按钮视图：退回读 contentSize，宁可放行也不误伤收起。
+        UIScrollView *ov = nil;
+        if ([vc respondsToSelector:@selector(overlayScrollView)]) {
+            ov = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(overlayScrollView));
+        }
         CGFloat csOver = ov ? (ov.contentSize.height - ov.frame.size.height) : 0;
         state = (csOver > kCCSFViewOverflowMin) ? 1 : 0;
-        CCSFLog("%s NO_BTN fallback csOver=%.0f -> %s", where, csOver,
-                state == 1 ? "OVERFLOW" : "FULL");
-        CCSFApplyContentSize(state, scrolls, nil, ov, 0.0);
-    } else {
-        // 双条件：底边确实超出可视区，且这行按钮上边缘已贴到屏幕底部。
-        // 铺满时最后一行上边缘离底部还有约一整行，不会误判；多一个按钮立即命中。
-        BOOL bottomOut = (over > kCCSFViewOverflowMin);
-        BOOL extraRow  = (ccsfBottomTop > visBottom - kCCSFBottomRowMin);
-        state = (bottomOut && extraRow) ? 1 : 0;
+        CCSFRestoreContentSizes(scrolls, vc);
+        ccsfLastState = state;
+        return state;
+    }
 
+    // 双条件：底边真的超出可视区，且这行按钮的上边缘已经贴到屏幕底部。
+    // 只满足其一（例如最后一行按钮只是略微贴边）一律按「铺满」处理 → 收起。
+    BOOL bottomOut = (over > kCCSFViewOverflowMin);
+    BOOL extraRow  = (btn > 0 && ccsfBottomTop > visBottom - kCCSFBottomRowMin);
+    state = (bottomOut && extraRow) ? 1 : 0;
+
+    if (state == 0) {
+        // 删掉多余按钮后必须还原容器。能走到这里说明锁已解除（面板在顶部），
+        // 因此不会再出现「下滑途中被强行还原 → 一帧弹回顶部」。
+        CCSFRestoreContentSizes(scrolls, vc);
+    } else {
         CGFloat need = maxBottom + 16.0;
         CGFloat cap = visBottom + kCCSFMaxReveal;
         if (need > cap) need = cap;
-        CCSFApplyContentSize(state, scrolls, host, ov, need);
-
-        CCSFLog("%s btn=%d bottom=%.0f top=%.0f comp=%.0f(%s) vis=%.0f over=%.0f out=%d row=%d host=%s -> %s",
-                where, btn, maxBottom, ccsfBottomTop, ccsfBottomComp,
-                ccsfBottomClass[0] ? ccsfBottomClass : "nil",
-                visBottom, over, bottomOut, extraRow,
-                host ? object_getClassName(host) : "nil",
-                state == 1 ? "OVERFLOW(slide)" : "FULL(dismiss)");
+        if (host) CCSFExpandIfNeeded((UIScrollView *)host, need);
+        UIScrollView *ov = nil;
+        if ([vc respondsToSelector:@selector(overlayScrollView)]) {
+            ov = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(overlayScrollView));
+        }
+        if (ov && ov != host) CCSFExpandIfNeeded(ov, need);
     }
 
     ccsfLastState = state;
-    ccsfCachedState = state;
-    ccsfCacheTime = now;
     return state;
 }
 
-// clamp 只作用于「上滑方向、位移递增」。下滑回顶部时把原始位移完整交回系统，
-// 保证交互式转场连续跟手，顶部状态栏模糊层不会被强制结束动画切掉。
-static CGPoint CCSFClampShiftTracked(CGPoint t, const char *where, CCSFShiftTrack *tr) {
+static void CCSFTrackReset(CCSFShiftTrack *tr) {
+    tr->lastAbs = 0; tr->reversing = NO; tr->armed = NO; tr->upSign = 0;
+}
+
+// v1.0.14：clamp 只作用于「上滑方向、位移递增」。
+// 下滑回顶部时（位移递减，或符号与上滑相反）一律把原始位移交回系统，
+// 保证交互式转场连续跟手，状态栏模糊层不会被强制结束动画切掉。
+static CGPoint CCSFClampShiftTracked(CGPoint t, CCSFShiftTrack *tr) {
     if (!ccsfEnabled || ccsfLastState != 1) { CCSFTrackReset(tr); return t; }
     CGFloat ay = fabs(t.y);
-    if (ay < 1.0) { CCSFTrackReset(tr); return t; }
+    if (ay < 1.0) {
+        CCSFTrackReset(tr);
+        ccsfReversingNow = NO;
+        return t;
+    }
     int sign = (t.y < 0.0) ? -1 : 1;
     if (ay > tr->lastAbs + 0.5) {
         tr->reversing = NO;
@@ -370,43 +336,52 @@ static CGPoint CCSFClampShiftTracked(CGPoint t, const char *where, CCSFShiftTrac
     }
     tr->lastAbs = ay;
 
-    if (tr->reversing || (tr->armed && sign != tr->upSign)) return t;
+    if (tr->reversing || (tr->armed && sign != tr->upSign)) {
+        ccsfReversingNow = YES;
+        return t;                       // 下滑：完全不干预
+    }
+    ccsfReversingNow = NO;
     if (ay <= kCCSFMaxShift) return t;
     CGFloat capped = copysign(kCCSFMaxShift, t.y);
-    CCSFLog("%s SHIFT y=%.0f -> %.0f (cap=%.0f)", where, t.y, capped, kCCSFMaxShift);
     return CGPointMake(t.x, capped);
 }
 
 // ============================================================
-// overlayVC — 手势闸门（只读判定结果，不维护任何会话状态）
+// overlayVC — 手势闸门
 // ============================================================
 %hook CCUIModularControlCenterOverlayViewController
 
-// 铺满时强制 NO 让收起手势接管；真溢出时强制 YES 放行滚动。
+// 可滚动闸门：铺满时强制 NO 让收起手势接管；真溢出时强制 YES 放行滚动。
 - (BOOL)_scrollViewIsScrollable {
     BOOL orig = %orig;
-    int state = ccsfEnabled ? CCSFDecide(self, "SCL") : -1;
+    int state = ccsfEnabled ? CCSFDecide(self) : -1;
     if (state == 0) return NO;
     if (state == 1) return YES;
     return orig;
 }
 
+// 滚动 pan 闸门：真溢出放行，铺满拦掉。
 - (BOOL)_scrollPanGestureRecognizerShouldBegin:(id)gesture {
-    CCSFInvalidateCache();              // 新手势：按当前真实布局重算一次
+    // 只有面板已回到顶部才允许重新判定；下滑的新手势面板还在上方，保持锁定。
+    if (CCSFPanelAtTop()) ccsfGestureLocked = NO;
     BOOL orig = %orig;
-    int state = ccsfEnabled ? CCSFDecide(self, "PAN") : -1;
+    int state = ccsfEnabled ? CCSFDecide(self) : -1;
     if (state == 1) {
+        ccsfGestureLocked = YES;
+        CCSFKeepLockAlive();
         CCSFTrackReset(&ccsfTrackUpdate);
         CCSFTrackReset(&ccsfTrackTrans);
+        ccsfReversingNow = NO;
         return YES;
     }
     if (state == 0) return NO;
     return orig;
 }
 
+// v1.0.13：这一路上一版漏了，铺满时若返回 orig(YES) 仍会放行 scroll pan。
 - (BOOL)_scrollPanGestureRecognizerCanBeginForGestureVelocity:(CGPoint)velocity {
     BOOL orig = %orig;
-    int state = ccsfEnabled ? CCSFDecide(self, "VEL") : -1;
+    int state = ccsfEnabled ? CCSFDecide(self) : -1;
     if (state == 1) return YES;
     if (state == 0) return NO;
     return orig;
@@ -414,66 +389,77 @@ static CGPoint CCSFClampShiftTracked(CGPoint t, const char *where, CCSFShiftTrac
 
 // 收起 pan / flick：真溢出时拦掉，让滚动独占上滑。
 - (BOOL)_dismissalPanGestureRecognizerShouldBegin:(id)gesture {
-    CCSFInvalidateCache();
+    // 面板已回顶时允许重新判定：删掉多余按钮后，收起手势要能恢复。
+    if (CCSFPanelAtTop()) ccsfGestureLocked = NO;
     BOOL orig = %orig;
-    int state = ccsfEnabled ? CCSFDecide(self, "DPAN") : -1;
+    int state = ccsfEnabled ? CCSFDecide(self) : -1;
     if (state == 1) return NO;
     return orig;
 }
 - (BOOL)_dismissalFlickGestureRecognizerShouldBegin:(id)gesture {
-    CCSFInvalidateCache();
+    if (CCSFPanelAtTop()) ccsfGestureLocked = NO;
     BOOL orig = %orig;
-    int state = ccsfEnabled ? CCSFDecide(self, "FLK") : -1;
+    int state = ccsfEnabled ? CCSFDecide(self) : -1;
     if (state == 1) return NO;
     return orig;
 }
 
-// 纯诊断用途，不再写入任何状态。
 - (void)scrollViewDidScroll:(id)sv {
     %orig;
-    if (ccsfEnabled && ccsfLastState == 1 && ccsfLines <= 600) {
-        UIScrollView *s = ((id (*)(id, SEL))objc_msgSend)(self, @selector(overlayScrollView));
-        if (s) CCSFLog("SCROLL offY=%.1f csH=%.0f", s.contentOffset.y, s.contentSize.height);
+    // v1.0.16：状态更新不依赖任何日志，两个容器都读：
+    // 真溢出滑行可能滚的是 host scrollView 而非 overlayScrollView。
+    CGFloat off = 0.0;
+    if ([sv isKindOfClass:[UIScrollView class]]) {
+        off = fabs(((UIScrollView *)sv).contentOffset.y);
     }
+    // 该类在 SDK 里只有前向声明，不能对 self 直接发消息，统一走 objc_msgSend。
+    UIScrollView *s = ((id (*)(id, SEL))objc_msgSend)(self, @selector(overlayScrollView));
+    if (s) off = fmax(off, fabs(s.contentOffset.y));
+
+    // 只在「真溢出滑行会话」内记录偏移。铺满/收起会话恒为 0，
+    // 保证 CCSFPanelAtTop() 恒 YES，锁一定能解开，收起手势不会被抢。
+    ccsfPanelOffsetAbs = (ccsfGestureLocked || ccsfLastState == 1) ? off : 0.0;
+    CCSFKeepLockAlive();
 }
 
 - (id)_beginDismissalAnimated:(BOOL)animated interactive:(BOOL)interactive {
-    CCSFLog(">>> DISMISS animated=%d interactive=%d", animated, interactive);
-    CCSFInvalidateCache();
-    CCSFTrackReset(&ccsfTrackUpdate);
-    CCSFTrackReset(&ccsfTrackTrans);
+    ccsfGestureLocked = NO;   // 真正开始收起，手势会话结束
+    ccsfPanelOffsetAbs = 0;
     return %orig;
 }
 
+// 控制中心重新出现时状态归零，删掉多余按钮后能重新判成「铺满」。
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    CCSFInvalidateCache();              // 控制中心重新出现，布局可能已变
-    CCSFTrackReset(&ccsfTrackUpdate);
-    CCSFTrackReset(&ccsfTrackTrans);
-    CCSFLog("VIEW DID APPEAR -> invalidate decision cache");
+    ccsfGestureLocked = NO;
+    ccsfPanelOffsetAbs = 0;
 }
 
 // 只在上滑方向限制最大位移；下滑回顶部完全交还原生交互。
 - (void)updatePresentationWithLocation:(CGPoint)location
                             translation:(CGPoint)translation
                                velocity:(CGPoint)velocity {
-    CGPoint t = CCSFClampShiftTracked(translation, "UPDATE", &ccsfTrackUpdate);
+    // v1.0.16：绝不在这里写「面板位置」——收起手势的 translation 也是手指位移。
+    CCSFKeepLockAlive();
+    CGPoint t = CCSFClampShiftTracked(translation, &ccsfTrackUpdate);
     %orig(location, t, velocity);
 }
 
 - (void)_updatePresentationForTransitionType:(unsigned long long)type
                                  translation:(CGPoint)translation
                                   interactive:(BOOL)interactive {
-    CGPoint t = CCSFClampShiftTracked(translation, "TRANS", &ccsfTrackTrans);
+    CGPoint t = CCSFClampShiftTracked(translation, &ccsfTrackTrans);
     %orig(type, t, interactive);
 }
 
 %end
 
 // ============================================================
-// 不再 hook CCUIOverlaySlideUpPresentationProvider._pullUpTranslation：
-// 它返回松手后的「目标位移」，钳它会把交互式转场改成一次性动画 →
-// 面板瞬间回顶、顶部状态栏模糊层被直接切掉（v1.0.15 结论）。
+// v1.0.15：不再 hook CCUIOverlaySlideUpPresentationProvider._pullUpTranslation。
+// 它返回的是「松手后的目标位移」，在下滑开始那一刻钳这个值，会让系统把交互式
+// 转场改成一次性动画 —— 面板瞬间回顶、顶部状态栏模糊层被直接切掉。
+// 底部空白仍由 updatePresentation / _updatePresentationForTransitionType
+// 两处「只在上滑方向」的 clamp 控制。
 // ============================================================
 
 // ============================================================
@@ -482,12 +468,6 @@ static CGPoint CCSFClampShiftTracked(CGPoint t, const char *where, CCSFShiftTrac
 %ctor {
     CCSFRelaunchPrefs();
     ccsfOrigCS = [[NSMutableDictionary alloc] init];
-    ccsfLog = fopen("/var/jb/tmp/ccsf_diag.txt", "w");
-    if (ccsfLog) {
-        fprintf(ccsfLog, "=== ControlCenterScrollFix v1.0.18 === enabled=%d maxShift=%.1f overflowMin=%.1f\n",
-                ccsfEnabled, kCCSFMaxShift, kCCSFViewOverflowMin);
-        fflush(ccsfLog);
-    }
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(),
         NULL,
