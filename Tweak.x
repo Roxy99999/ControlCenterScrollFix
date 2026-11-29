@@ -1,22 +1,20 @@
 //
-//  控制中心上滑修复 — Tweak.x   (v1.0.5)
+//  控制中心上滑修复 — Tweak.x   (v1.0.6)
 //  目标：iOS 15.4.1 / Dopamine (rootless) / iPhone 12 mini (A14 arm64e)
 //
 //  行为：
-//   · 竖屏、按钮刚好铺满、下面没有额外按钮 → 上滑 = 收起控制中心（等同“没堆满”）
+//   · 竖屏、按钮刚好铺满、下面没有额外按钮 → 上滑 = 收起控制中心
 //   · 竖屏、下面真有按钮要露出            → 上滑 = 整板滑行露出下面按钮
 //   · 横屏（左右排布）                    → 完全放行系统原生左右滑动，不干预
 //
-//  v1.0.5 依据视频 + 真机日志修正：
-//   视频：真溢出（下方明显有一排按钮被截断）时上滑，面板全程未上移，直接 blur 收起。
-//   日志：多一行 overflow=51 时 scroll pan 闸门已开（PAN panOrig=1，连续十几次调用），
-//         但结尾出现 >>> DISMISS interactive=0 —— interactive=0 是 flick（快速轻扫）
-//         触发的系统补完收起动画，不是手指拖动。说明上滑被收起手势（flick/pan）抢走，
-//         光放行 scroll pan 不够。
-//   本版：真溢出时同时禁掉 _dismissalPanGestureRecognizerShouldBegin: 与
-//         _dismissalFlickGestureRecognizerShouldBegin:，让 scroll pan 独占上滑；
-//         铺满时收起手势一律走原逻辑（保证收起可用）；横屏一律 %orig 不干预。
-//         scroll pan 三闸门在真溢出时仍强制放行，避免系统内部状态打折扣。
+//  v1.0.6 — 前五版改手势闸门无效（视频证明面板全程未动、直接收起）。
+//  本版三路并进：
+//   1) 真溢出但可滚距离不足一整行时，手势开始时把 contentSize 撑到
+//      "多两行"的可滚量，复用系统已验证的滑行逻辑（多两行时能滑）。
+//   2) hook presentation provider 的 finalTransitionTypeForState:，真溢出+上滑时
+//      放大 translation 喂给 %orig，让系统自己算出"展开滑行"类型，不猜枚举数值。
+//   3) 补齐之前漏掉的 scrollView:gestureRecognizerShouldBegin: 闸门。
+//   全链路日志兜底：contentSize / contentOffset / transition type / translation。
 //
 //  类/方法签名来自 iOS 15.5 class-dump（lechium/iPhone_OS_15.5，与 15.4.1 差一小版本）。
 //
@@ -32,12 +30,13 @@ static BOOL ccsfEnabled = YES;
 
 // 真机数据：铺满 overflow=-33，多一行 +51，多两行 +135，一行 = 84pt。
 static const CGFloat kCCSFRealOverflowMin = 10.0;
+static const CGFloat kCCSFSlideMinOverflow = 90.0;  // 撑大到这个可滚量（≈多一行多一点）
 
 // ---------- 校准日志（确认无误后会移除）----------
 static FILE *ccsfLog = NULL;
 static int ccsfLines = 0;
 static void CCSFLog(const char *fmt, ...) {
-    if (!ccsfLog || ccsfLines > 500) return;
+    if (!ccsfLog || ccsfLines > 800) return;
     fprintf(ccsfLog, "%3d ", ccsfLines++);
     va_list args;
     va_start(args, fmt);
@@ -53,6 +52,9 @@ static int ccsfPanOrig = -1;
 static int ccsfPanVelOrig = -1;
 static int ccsfDismissPanOrig = -1;
 static int ccsfDismissFlickOrig = -1;
+
+// overlayVC 弱引用：presentation provider 里没有 self，靠它拿 scrollView 判定。
+static __weak id ccsfOverlayVC = nil;
 
 static void CCSFRelaunchPrefs() {
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
@@ -71,7 +73,7 @@ static void CCSFRelaunchPrefs() {
 //   0 = 竖屏刚好铺满
 //  -1 = 横屏 / 读不到 / 布局未就绪 → 完全放行系统原逻辑，绝不误伤
 static int CCSFDecide(id self, const char *where) {
-    if (![self respondsToSelector:@selector(overlayScrollView)]) {
+    if (!self || ![self respondsToSelector:@selector(overlayScrollView)]) {
         CCSFLog("%s NO_OVERLAY_SCROLLVIEW -> PASS", where);
         return -1;
     }
@@ -101,29 +103,136 @@ static int CCSFDecide(id self, const char *where) {
     CGFloat visibleH = (fs.height > 1.0) ? fs.height : bs.height;
     CGFloat overflow = cs.height - visibleH;
     int state = (overflow > kCCSFRealOverflowMin) ? 1 : 0;
-    CCSFLog("%s PORTRAIT csH=%.0f visH=%.0f overflow=%.1f offY=%.1f paging=%d sysScroll=%d panOrig=%d panVel=%d dPan=%d dFlick=%d -> %s",
-            where, cs.height, visibleH, overflow, sv.contentOffset.y, sv.pagingEnabled ? 1 : 0,
+    CCSFLog("%s PORTRAIT csH=%.0f visH=%.0f overflow=%.1f offY=%.1f sys=%d pan=%d vel=%d dPan=%d dFlick=%d -> %s",
+            where, cs.height, visibleH, overflow, sv.contentOffset.y,
             ccsfSysScrollable, ccsfPanOrig, ccsfPanVelOrig, ccsfDismissPanOrig, ccsfDismissFlickOrig,
             state == 1 ? "OVERFLOW(slide)" : (state == 0 ? "FULL(dismiss)" : "NATIVE"));
     return state;
 }
 
+// 真溢出且可滚距离不足时，把 contentSize 撑到 kCCSFSlideMinOverflow，
+// 让系统按"多两行"的已验证逻辑产生整板滑行。只在手势开始时改一次，避免影响静态布局。
+static void CCSFEnsureSlideRoom(id self) {
+    if (!self || ![self respondsToSelector:@selector(overlayScrollView)]) return;
+    UIScrollView *sv = ((id (*)(id, SEL))objc_msgSend)(self, @selector(overlayScrollView));
+    if (!sv) return;
+    CGSize cs = sv.contentSize;
+    CGFloat visH = sv.frame.size.height > 1.0 ? sv.frame.size.height : sv.bounds.size.height;
+    if (cs.height - visH > kCCSFRealOverflowMin && cs.height - visH < kCCSFSlideMinOverflow) {
+        CGSize newSize = CGSizeMake(cs.width, visH + kCCSFSlideMinOverflow);
+        [sv setContentSize:newSize];
+        CCSFLog("EXPAND contentSize.height %.0f -> %.0f (visH=%.0f)", cs.height, newSize.height, visH);
+    }
+}
+
 // ============================================================
-// CCUIModularControlCenterOverlayViewController — 手势仲裁中心
+// presentation provider — 最终转场类型判定（整板滑行 vs 收起）
+// 真溢出 + 上滑：放大上滑位移喂给 %orig，让系统自己算出展开类型，不猜枚举数值。
+// ============================================================
+%hook CCUIOverlayStatusBarPresentationProvider
+- (unsigned long long)finalTransitionTypeForState:(id)state gestureTranslation:(CGPoint)trans gestureVelocity:(CGPoint)vel {
+    int s = ccsfEnabled ? CCSFDecide(ccsfOverlayVC, "FTYPE") : -1;
+    if (s == 1 && trans.y < -0.5) {
+        CGPoint bigTrans = CGPointMake(trans.x, -240.0);
+        CGPoint softVel  = CGPointMake(vel.x, -60.0);
+        unsigned long long t = %orig(state, bigTrans, softVel);
+        CCSFLog("FTYPE StatusBar FORCED trans.y %.0f->%.0f vel.y %.0f->%.0f type=%llu",
+                trans.y, bigTrans.y, vel.y, softVel.y, t);
+        return t;
+    }
+    unsigned long long t = %orig;
+    CCSFLog("FTYPE StatusBar NATIVE trans=(%.0f,%.0f) vel=(%.0f,%.0f) type=%llu",
+            trans.x, trans.y, vel.x, vel.y, t);
+    return t;
+}
+- (id)transitionStateForType:(unsigned long long)type interactive:(BOOL)interactive translation:(CGPoint)trans {
+    id st = %orig;
+    const char *desc = [[st description] UTF8String];
+    CCSFLog("TSTATE StatusBar type=%llu interactive=%d => %s", type, interactive, desc ? desc : "(nil)");
+    return st;
+}
+%end
+
+%hook CCUIOverlaySlideUpPresentationProvider
+- (unsigned long long)finalTransitionTypeForState:(id)state gestureTranslation:(CGPoint)trans gestureVelocity:(CGPoint)vel {
+    int s = ccsfEnabled ? CCSFDecide(ccsfOverlayVC, "FTYPE") : -1;
+    if (s == 1 && trans.y < -0.5) {
+        CGPoint bigTrans = CGPointMake(trans.x, -240.0);
+        CGPoint softVel  = CGPointMake(vel.x, -60.0);
+        unsigned long long t = %orig(state, bigTrans, softVel);
+        CCSFLog("FTYPE SlideUp FORCED trans.y %.0f->%.0f vel.y %.0f->%.0f type=%llu",
+                trans.y, bigTrans.y, vel.y, softVel.y, t);
+        return t;
+    }
+    unsigned long long t = %orig;
+    CCSFLog("FTYPE SlideUp NATIVE trans=(%.0f,%.0f) vel=(%.0f,%.0f) type=%llu",
+            trans.x, trans.y, vel.x, vel.y, t);
+    return t;
+}
+- (id)transitionStateForType:(unsigned long long)type interactive:(BOOL)interactive translation:(CGPoint)trans {
+    id st = %orig;
+    const char *desc = [[st description] UTF8String];
+    CCSFLog("TSTATE SlideUp type=%llu interactive=%d => %s", type, interactive, desc ? desc : "(nil)");
+    return st;
+}
+%end
+
+%hook CCUIOverlayScaleFadePresentationProvider
+- (unsigned long long)finalTransitionTypeForState:(id)state gestureTranslation:(CGPoint)trans gestureVelocity:(CGPoint)vel {
+    int s = ccsfEnabled ? CCSFDecide(ccsfOverlayVC, "FTYPE") : -1;
+    if (s == 1 && trans.y < -0.5) {
+        CGPoint bigTrans = CGPointMake(trans.x, -240.0);
+        CGPoint softVel  = CGPointMake(vel.x, -60.0);
+        unsigned long long t = %orig(state, bigTrans, softVel);
+        CCSFLog("FTYPE ScaleFade FORCED trans.y %.0f->%.0f vel.y %.0f->%.0f type=%llu",
+                trans.y, bigTrans.y, vel.y, softVel.y, t);
+        return t;
+    }
+    unsigned long long t = %orig;
+    CCSFLog("FTYPE ScaleFade NATIVE trans=(%.0f,%.0f) vel=(%.0f,%.0f) type=%llu",
+            trans.x, trans.y, vel.x, vel.y, t);
+    return t;
+}
+- (id)transitionStateForType:(unsigned long long)type interactive:(BOOL)interactive translation:(CGPoint)trans {
+    id st = %orig;
+    const char *desc = [[st description] UTF8String];
+    CCSFLog("TSTATE ScaleFade type=%llu interactive=%d => %s", type, interactive, desc ? desc : "(nil)");
+    return st;
+}
+%end
+
+// ============================================================
+// overlayVC — 手势闸门 + 缓存引用 + 撑开可滚距离
 // ============================================================
 %hook CCUIModularControlCenterOverlayViewController
 
-// 滚动 pan 闸门：铺满时强制 NO；真溢出时强制 YES；横屏走原逻辑。
-- (BOOL)_scrollPanGestureRecognizerShouldBegin:(id)gesture {
+- (void)viewDidLoad {
+    %orig;
+    ccsfOverlayVC = self;
+}
+
+// 补齐之前漏掉的闸门：scrollView 的 delegate 判定。
+- (BOOL)scrollView:(id)sv gestureRecognizerShouldBegin:(id)gesture {
     BOOL orig = %orig;
-    ccsfPanOrig = orig ? 1 : 0;
-    int state = ccsfEnabled ? CCSFDecide(self, "PAN") : -1;
-    if (state == 0) return NO;
+    int state = ccsfEnabled ? CCSFDecide(self, "SVGB") : -1;
     if (state == 1) return YES;
     return orig;
 }
 
-// 速度门控：真溢出时强制 YES，避免小溢出被速度阈值砍掉。
+// 滚动 pan 闸门：真溢出时先撑开可滚距离，再强制放行。
+- (BOOL)_scrollPanGestureRecognizerShouldBegin:(id)gesture {
+    BOOL orig = %orig;
+    ccsfPanOrig = orig ? 1 : 0;
+    ccsfOverlayVC = self;
+    int state = ccsfEnabled ? CCSFDecide(self, "PAN") : -1;
+    if (state == 1) {
+        CCSFEnsureSlideRoom(self);
+        return YES;
+    }
+    if (state == 0) return NO;
+    return orig;
+}
+
 - (BOOL)_scrollPanGestureRecognizerCanBeginForGestureVelocity:(CGPoint)velocity {
     BOOL orig = %orig;
     ccsfPanVelOrig = orig ? 1 : 0;
@@ -132,7 +241,6 @@ static int CCSFDecide(id self, const char *where) {
     return orig;
 }
 
-// 让系统内部同步认为此刻“可滚动/不可滚动”。
 - (BOOL)_scrollViewIsScrollable {
     BOOL orig = %orig;
     ccsfSysScrollable = orig ? 1 : 0;
@@ -142,31 +250,30 @@ static int CCSFDecide(id self, const char *where) {
     return orig;
 }
 
-// 收起 pan：真溢出时强制 NO，让 scroll pan 独占上滑；铺满/横屏走原逻辑。
+// 收起 pan / flick：真溢出时拦掉，让滚动独占上滑。
 - (BOOL)_dismissalPanGestureRecognizerShouldBegin:(id)gesture {
     BOOL orig = %orig;
     ccsfDismissPanOrig = orig ? 1 : 0;
     int state = ccsfEnabled ? CCSFDecide(self, "DPAN") : -1;
-    if (state == 1) {
-        CCSFLog("DPAN -> forced NO (orig=%d)", ccsfDismissPanOrig);
-        return NO;
-    }
+    if (state == 1) return NO;
     return orig;
 }
-
-// 收起 flick（快速轻扫，interactive=0 的元凶）：真溢出时强制 NO。
 - (BOOL)_dismissalFlickGestureRecognizerShouldBegin:(id)gesture {
     BOOL orig = %orig;
     ccsfDismissFlickOrig = orig ? 1 : 0;
     int state = ccsfEnabled ? CCSFDecide(self, "FLK") : -1;
-    if (state == 1) {
-        CCSFLog("FLK -> forced NO (orig=%d)", ccsfDismissFlickOrig);
-        return NO;
-    }
+    if (state == 1) return NO;
     return orig;
 }
 
-// 记录是否真的走到收起，用于校准。
+- (void)scrollViewDidScroll:(id)sv {
+    %orig;
+    if (ccsfEnabled && ccsfOverlayVC == self) {
+        UIScrollView *s = ((id (*)(id, SEL))objc_msgSend)(self, @selector(overlayScrollView));
+        if (s) CCSFLog("SCROLL offY=%.1f csH=%.0f", s.contentOffset.y, s.contentSize.height);
+    }
+}
+
 - (id)_beginDismissalAnimated:(BOOL)animated interactive:(BOOL)interactive {
     CCSFLog(">>> DISMISS animated=%d interactive=%d", animated, interactive);
     return %orig;
@@ -181,8 +288,8 @@ static int CCSFDecide(id self, const char *where) {
     CCSFRelaunchPrefs();
     ccsfLog = fopen("/var/jb/tmp/ccsf_diag.txt", "w");
     if (ccsfLog) {
-        fprintf(ccsfLog, "=== ControlCenterScrollFix v1.0.5 === enabled=%d min=%.1f\n",
-                ccsfEnabled, kCCSFRealOverflowMin);
+        fprintf(ccsfLog, "=== ControlCenterScrollFix v1.0.6 === enabled=%d min=%.1f slideMin=%.1f\n",
+                ccsfEnabled, kCCSFRealOverflowMin, kCCSFSlideMinOverflow);
         fflush(ccsfLog);
     }
     CFNotificationCenterAddObserver(
