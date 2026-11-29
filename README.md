@@ -9,7 +9,7 @@ iOS 15.4.1 / Dopamine rootless 越狱插件。
 - 包名：`com.roxy.controlcenterscrollfix`
 - 架构：arm64 + arm64e（fat）
 - 环境：iOS 15.4.1 / Dopamine rootless
-- 当前版本：1.0.4（真溢出时强制放行 scroll pan 三处闸门；含校准日志，确认后移除）
+- 当前版本：1.0.5（真溢出时同时禁掉 dismissal pan/flick 收起手势，让滚动独占上滑；含校准日志，确认后移除）
 - 安装后在设置中开启主开关，开关即时生效；注销时机由 Sileo 完成页自行选择。
 
 ## 编译

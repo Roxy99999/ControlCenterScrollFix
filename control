@@ -1,6 +1,6 @@
 Package: com.roxy.controlcenterscrollfix
 Name: 控制中心上滑修复
-Version: 1.0.4
+Version: 1.0.5
 Architecture: iphoneos-arm64
 Description: iOS 15.4.1 控制中心控制按钮刚好铺满时上滑收起、真溢出时保留原生滑行；横屏左右滑动不受影响。适用于 Dopamine rootless。
 Maintainer: Roxy
