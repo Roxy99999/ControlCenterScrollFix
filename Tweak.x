@@ -65,8 +65,9 @@ static int CCSFDecide(id self) {
 
     CGSize cs = sv.contentSize;
     CGSize bs = sv.bounds.size;
-    BOOL landscape = UIInterfaceOrientationIsLandscape([[UIApplication sharedApplication] statusBarOrientation]);
-    if (!landscape && cs.width > bs.width + 8.0) landscape = YES; // 横向排布也按横屏处理
+    // 横屏判定完全用尺寸，避开 statusBarOrientation（iOS 13+ deprecated，云端 -Werror 报错）。
+    // 横屏时内容左右排布：scrollView 更宽（bounds 宽>高），或 contentSize 宽度超出可视宽度。
+    BOOL landscape = (bs.width > bs.height) || (cs.width > bs.width + 8.0);
     CGFloat diffY = cs.height - bs.height;
     int sysScrollable = -1;
     if ([self respondsToSelector:@selector(_scrollViewIsScrollable)]) {
